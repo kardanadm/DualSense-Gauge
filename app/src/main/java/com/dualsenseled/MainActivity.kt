@@ -75,7 +75,7 @@ object LedState {
     }
 
     fun scanDevices(im: InputManager): Triple<InputDevice?, InputDevice?, String> {
-        val devices = im.inputDeviceIds.mapNotNull { InputDevice.getDevice(it) }
+        val devices = im.inputDeviceIds.toList().mapNotNull { InputDevice.getDevice(it) }
         val sb = StringBuilder()
         var battDev: InputDevice? = null
         var lightDev: InputDevice? = null
