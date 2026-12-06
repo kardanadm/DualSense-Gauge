@@ -548,4 +548,75 @@ class MainActivity : Activity() {
             })
         }
 
-        val tvLogTitle = TextView(this).apply 
+                val tvLogTitle = TextView(this).apply {
+            text = "Cihaz Teşhis Bilgisi:"
+            setTextColor(Color.parseColor("#8A94A6"))
+            setPadding(0, 32, 0, 8)
+        }
+
+        tvLog = TextView(this).apply {
+            text = ""
+            textSize = 13f
+            setTextColor(Color.parseColor("#9EF0B5"))
+        }
+
+        root.addView(tvTitle)
+        root.addView(tvBattery)
+        root.addView(tvStatus)
+        root.addView(tvColorName)
+        root.addView(colorBar)
+        root.addView(btnToggle)
+        root.addView(swPalette)
+        root.addView(swTest)
+        root.addView(swChargeTest)
+        root.addView(tvManualLabel)
+        root.addView(seekBar)
+        root.addView(tvLogTitle)
+        root.addView(tvLog)
+
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.BLACK)
+            addView(root)
+        }
+        setContentView(scroll)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        uiHandler.post(uiTicker)
+    }
+
+    override fun onPause() {
+        uiHandler.removeCallbacks(uiTicker)
+        super.onPause()
+    }
+
+    private fun refreshUi() {
+        if (!LedState.isServiceRunning) {
+            val (battDev, _, log) = LedState.scanDevices(inputManager)
+            LedState.deviceLog = log
+            if (battDev != null) {
+                val bs = battDev.batteryState
+                LedState.batteryPercent = (bs.capacity * 100f).toInt().coerceIn(0, 100)
+                LedState.isCharging = bs.status == BatteryState.STATUS_CHARGING
+                LedState.batteryStatusText = "Servis kapalı (Kol bağlı)"
+            } else {
+                LedState.batteryPercent = -1
+                LedState.isCharging = false
+                LedState.batteryStatusText = "Servis kapalı"
+            }
+        }
+
+        tvBattery.text = if (LedState.batteryPercent >= 0) "%${LedState.batteryPercent}" else "--%"
+        tvStatus.text = LedState.batteryStatusText
+        tvColorName.text = "Aktif Renk: ${LedState.activeColorName}"
+        colorBar.setBackgroundColor(
+            if (LedState.activeColor == 0) Color.DKGRAY else LedState.activeColor
+        )
+        btnToggle.text = if (LedState.isServiceRunning) "Servisi Durdur" else "Servisi Başlat"
+
+        val errLine = if (LedState.lastError.isNotEmpty()) "\n${LedState.lastError}" else ""
+        tvLog.text = LedState.deviceLog + errLine
+    }
+}
+
