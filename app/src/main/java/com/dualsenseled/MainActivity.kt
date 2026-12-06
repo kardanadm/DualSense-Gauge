@@ -11,7 +11,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.graphics.drawable.Icon
 import android.hardware.BatteryState
 import android.hardware.input.InputManager
 import android.hardware.lights.Light
@@ -23,6 +28,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.view.InputDevice
 import android.view.View
 import android.widget.Button
@@ -31,47 +37,80 @@ import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Switch
 import android.widget.TextView
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.roundToInt
 
 object LedState {
-    var useYellowNavy: Boolean = false
+    private const val PREFS_NAME = "ds_led_prefs"
+    private const val KEY_SIMPLE_MODE = "simple_five_tier"
+
+    var useSimpleFiveTier: Boolean = false
     var manualTestMode: Boolean = false
+    var manualChargingTest: Boolean = false
     var manualPercent: Int = 100
+
     var isServiceRunning: Boolean = false
     var batteryPercent: Int = -1
+    var isCharging: Boolean = false
     var batteryStatusText: String = "Bilinmiyor"
-    var activeColor: Int = 0x00000000
+    var activeColor: Int = 0
+    var activeColorName: String = "-"
     var lastError: String = ""
     var deviceLog: String = "Taranıyor..."
 
-    fun colorForPercent(percent: Int, yellowNavy: Boolean): Int {
-        val hex = if (yellowNavy) {
+    var onStateChanged: (() -> Unit)? = null
+
+    fun loadPrefs(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        useSimpleFiveTier = prefs.getBoolean(KEY_SIMPLE_MODE, false)
+    }
+
+    fun saveSimpleMode(context: Context, value: Boolean) {
+        useSimpleFiveTier = value
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_SIMPLE_MODE, value)
+            .apply()
+        triggerUpdate()
+    }
+
+    fun triggerUpdate() {
+        onStateChanged?.invoke()
+    }
+
+    fun colorInfoForPercent(percent: Int, simpleFiveTier: Boolean): Pair<Int, String> {
+        val (hex, name) = if (simpleFiveTier) {
             when {
-                percent >= 95 -> "#0010AA"
-                percent >= 85 -> "#0033FF"
-                percent >= 75 -> "#00AAFF"
-                percent >= 65 -> "#FFFF66"
-                percent >= 55 -> "#FFEE00"
-                percent >= 45 -> "#FFBB00"
-                percent >= 35 -> "#FF7700"
-                percent >= 25 -> "#FF3300"
-                percent >= 15 -> "#FF0000"
-                else -> "#FF0000"
+                percent >= 75 -> "#00FF00" to "Yeşil (Dolu)"
+                percent >= 45 -> "#FFE600" to "Sarı (Orta)"
+                percent >= 25 -> "#FF3B00" to "Turuncu (Azalıyor)"
+                percent >= 15 -> "#FF0000" to "Kırmızı (Düşük)"
+                else -> "#FF0000" to "Kritik Kırmızı"
             }
         } else {
             when {
-                percent >= 95 -> "#0022FF"
-                percent >= 85 -> "#0099FF"
-                percent >= 75 -> "#00FFFF"
-                percent >= 65 -> "#00FF22"
-                percent >= 55 -> "#88FF00"
-                percent >= 45 -> "#FFEE00"
-                percent >= 35 -> "#FF9900"
-                percent >= 25 -> "#FF3B00"
-                percent >= 15 -> "#FF0000"
-                else -> "#FF0000"
+                percent >= 95 -> "#0000FF" to "Koyu Mavi"
+                percent >= 85 -> "#0099FF" to "Buz Mavisi"
+                percent >= 75 -> "#00FFFF" to "Turkuaz"
+                percent >= 65 -> "#00FF00" to "Saf Yeşil"
+                percent >= 55 -> "#FFE600" to "Net Sarı"
+                percent >= 45 -> "#FF3B00" to "Turuncu"
+                percent >= 35 -> "#7700FF" to "Mor"
+                percent >= 25 -> "#FF0099" to "Fuşya"
+                percent >= 15 -> "#FF0000" to "Sabit Kırmızı"
+                else -> "#FF0000" to "Kritik Kırmızı"
             }
         }
-        return Color.parseColor(hex)
+        return Color.parseColor(hex) to name
+    }
+
+    fun scaleColor(color: Int, factor: Float): Int {
+        val f = factor.coerceIn(0f, 1f)
+        val r = (Color.red(color) * f).roundToInt().coerceIn(0, 255)
+        val g = (Color.green(color) * f).roundToInt().coerceIn(0, 255)
+        val b = (Color.blue(color) * f).roundToInt().coerceIn(0, 255)
+        return Color.rgb(r, g, b)
     }
 
     fun scanDevices(im: InputManager): Triple<InputDevice?, InputDevice?, String> {
@@ -112,25 +151,30 @@ class LedService : Service() {
     private lateinit var inputManager: InputManager
     private lateinit var notifManager: NotificationManager
 
+    private var cachedLightDev: InputDevice? = null
     private var activeLightDeviceId = -1
     private var lightsSession: LightsManager.LightsSession? = null
     private var activeRgbLight: Light? = null
+
+    private var lastScanTime = 0L
     private var blinkOn = true
+    private var lastBlinkToggle = 0L
+    private var breathStartTime = 0L
     private var lastAppliedColor = Int.MIN_VALUE
-    private var refreshTicks = 0
-    private var lastNotifText = ""
+    private var lastNotifKey = ""
 
     private val channelId = "dualsense_led_channel"
 
     private val tickRunnable = object : Runnable {
         override fun run() {
-            updateLoop()
-            handler.postDelayed(this, 1000L)
+            val nextDelay = updateLoop(forceScan = false)
+            handler.postDelayed(this, nextDelay)
         }
     }
 
     override fun onCreate() {
         super.onCreate()
+        LedState.loadPrefs(this)
         inputManager = getSystemService(Context.INPUT_SERVICE) as InputManager
         notifManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
@@ -144,31 +188,78 @@ class LedService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         LedState.isServiceRunning = true
-        val notif = buildNotification("DualSense aranıyor...")
+        breathStartTime = SystemClock.elapsedRealtime()
+        lastScanTime = 0L
+        lastNotifKey = ""
+
+        LedState.onStateChanged = {
+            handler.removeCallbacks(tickRunnable)
+            val nextDelay = updateLoop(forceScan = false)
+            handler.postDelayed(tickRunnable, nextDelay)
+        }
+
+        val notif = buildNotification("DualSense aranıyor...", -1, false)
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(1, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
             startForeground(1, notif)
         }
+
         handler.removeCallbacks(tickRunnable)
-        handler.post(tickRunnable)
+        handler.post {
+            val nextDelay = updateLoop(forceScan = true)
+            handler.postDelayed(tickRunnable, nextDelay)
+        }
         return START_STICKY
     }
 
-    private fun buildNotification(text: String): Notification {
+    private fun createPercentIcon(percent: Int, charging: Boolean): Icon {
+        val size = 96
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bmp)
+        val text = percent.coerceIn(0, 100).toString()
+
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            textAlign = Paint.Align.CENTER
+            textSize = when {
+                text.length >= 3 -> 52f
+                text.length == 2 -> 68f
+                else -> 74f
+            }
+        }
+
+        val fm = paint.fontMetrics
+        val centerY = (if (charging) 41f else 48f) - (fm.ascent + fm.descent) / 2f
+        canvas.drawText(text, size / 2f, centerY, paint)
+
+        if (charging) {
+            val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+            canvas.drawRoundRect(16f, 80f, 80f, 90f, 4f, 4f, barPaint)
+        }
+        return Icon.createWithBitmap(bmp)
+    }
+
+    private fun buildNotification(text: String, percent: Int, charging: Boolean): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE
         )
-        return Notification.Builder(this, channelId)
+        val builder = Notification.Builder(this, channelId)
             .setContentTitle("DualSense LED")
             .setContentText(text)
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentIntent(openIntent)
             .setOngoing(true)
-            .build()
+
+        if (percent >= 0) {
+            builder.setSmallIcon(createPercentIcon(percent, charging))
+        } else {
+            builder.setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+        }
+        return builder.build()
     }
 
     private fun closeSession() {
@@ -182,22 +273,29 @@ class LedService : Service() {
         lastAppliedColor = Int.MIN_VALUE
     }
 
-    private fun updateLoop() {
-        val (battDev, lightDev, log) = LedState.scanDevices(inputManager)
-        LedState.deviceLog = log
+    private fun updateLoop(forceScan: Boolean): Long {
+        val now = SystemClock.elapsedRealtime()
+        if (forceScan || now - lastScanTime >= 2000L || cachedLightDev == null) {
+            lastScanTime = now
+            val (battDev, lightDev, log) = LedState.scanDevices(inputManager)
+            LedState.deviceLog = log
+            cachedLightDev = lightDev
 
-        if (battDev != null) {
-            val bs = battDev.batteryState
-            LedState.batteryPercent = (bs.capacity * 100f).toInt().coerceIn(0, 100)
-            LedState.batteryStatusText = when (bs.status) {
-                BatteryState.STATUS_CHARGING -> "Şarj Oluyor"
-                BatteryState.STATUS_FULL -> "Tam Dolu"
-                BatteryState.STATUS_DISCHARGING -> "Pilde"
-                else -> "Bağlı"
+            if (battDev != null) {
+                val bs = battDev.batteryState
+                LedState.batteryPercent = (bs.capacity * 100f).toInt().coerceIn(0, 100)
+                LedState.isCharging = bs.status == BatteryState.STATUS_CHARGING
+                LedState.batteryStatusText = when (bs.status) {
+                    BatteryState.STATUS_CHARGING -> "Şarj Oluyor (Nefes)"
+                    BatteryState.STATUS_FULL -> "Tam Dolu"
+                    BatteryState.STATUS_DISCHARGING -> "Pilde"
+                    else -> "Bağlı"
+                }
+            } else {
+                LedState.batteryPercent = -1
+                LedState.isCharging = false
+                LedState.batteryStatusText = "Kol bağlı değil"
             }
-        } else {
-            LedState.batteryPercent = -1
-            LedState.batteryStatusText = "Kol bağlı değil"
         }
 
         val effectivePercent = if (LedState.manualTestMode) {
@@ -206,23 +304,62 @@ class LedService : Service() {
             LedState.batteryPercent
         }
 
-        val notifText = if (LedState.manualTestMode) {
-            "Test Modu: %$effectivePercent"
-        } else if (LedState.batteryPercent >= 0) {
-            "Pil: %${LedState.batteryPercent} (${LedState.batteryStatusText})"
+        val effectiveCharging = if (LedState.manualTestMode) {
+            LedState.manualChargingTest
         } else {
-            "DualSense bekleniyor..."
-        }
-        if (notifText != lastNotifText) {
-            lastNotifText = notifText
-            notifManager.notify(1, buildNotification(notifText))
+            LedState.isCharging
         }
 
+        val notifText = when {
+            LedState.manualTestMode && effectiveCharging -> "Test: %$effectivePercent (Şarj Nefesi)"
+            LedState.manualTestMode -> "Test Modu: %$effectivePercent"
+            LedState.batteryPercent >= 0 -> "Pil: %${LedState.batteryPercent} • ${LedState.batteryStatusText}"
+            else -> "DualSense bekleniyor..."
+        }
+        val notifKey = "$effectivePercent|$effectiveCharging|$notifText"
+        if (notifKey != lastNotifKey) {
+            lastNotifKey = notifKey
+            notifManager.notify(1, buildNotification(notifText, effectivePercent, effectiveCharging))
+        }
+
+        val lightDev = cachedLightDev
         if (lightDev == null || effectivePercent < 0) {
             closeSession()
-            LedState.activeColor = 0x00000000
-            return
+            LedState.activeColor = 0
+            LedState.activeColorName = "-"
+            return 2000L
         }
+
+        val (baseColor, colorName) = LedState.colorInfoForPercent(effectivePercent, LedState.useSimpleFiveTier)
+        LedState.activeColorName = colorName
+
+        val nextDelay: Long
+        val targetColor: Int
+
+        if (effectiveCharging) {
+            // 3.6 saniyelik yumuşak sinüs-kare nefes alma döngüsü (tepe parlaklık %72)
+            val cycleMs = 3600.0
+            val elapsed = (now - breathStartTime) % cycleMs.toLong()
+            val phase = (elapsed / cycleMs) * 2.0 * PI
+            val wave = (1.0 - cos(phase)) / 2.0
+            val curved = wave * wave
+            val factor = (0.04 + 0.68 * curved).toFloat()
+            targetColor = LedState.scaleColor(baseColor, factor)
+            nextDelay = 140L
+        } else if (effectivePercent <= 14) {
+            if (now - lastBlinkToggle >= 650L) {
+                blinkOn = !blinkOn
+                lastBlinkToggle = now
+            }
+            targetColor = if (blinkOn) baseColor else 0x00000000
+            nextDelay = 650L
+        } else {
+            blinkOn = true
+            targetColor = baseColor
+            nextDelay = 2000L
+        }
+
+        LedState.activeColor = targetColor
 
         try {
             if (lightDev.id != activeLightDeviceId || lightsSession == null) {
@@ -234,36 +371,26 @@ class LedService : Service() {
                 }
             }
 
-            val baseColor = LedState.colorForPercent(effectivePercent, LedState.useYellowNavy)
-            val shouldBlink = effectivePercent <= 14
-            val targetColor = if (shouldBlink) {
-                blinkOn = !blinkOn
-                if (blinkOn) baseColor else 0x00000000
-            } else {
-                blinkOn = true
-                baseColor
-            }
-
-            LedState.activeColor = targetColor
-            refreshTicks++
-
             val light = activeRgbLight
             val session = lightsSession
-            if (light != null && session != null && (targetColor != lastAppliedColor || refreshTicks >= 5)) {
+            if (light != null && session != null && targetColor != lastAppliedColor) {
                 val state = LightState.Builder().setColor(targetColor).build()
                 val req = LightsRequest.Builder().addLight(light, state).build()
                 session.requestLights(req)
                 lastAppliedColor = targetColor
-                refreshTicks = 0
                 LedState.lastError = ""
             }
         } catch (e: Exception) {
             LedState.lastError = "LED Hatası: ${e.message}"
             closeSession()
+            cachedLightDev = null
         }
+
+        return nextDelay
     }
 
     override fun onDestroy() {
+        LedState.onStateChanged = null
         handler.removeCallbacks(tickRunnable)
         closeSession()
         LedState.isServiceRunning = false
@@ -279,6 +406,7 @@ class MainActivity : Activity() {
 
     private lateinit var tvBattery: TextView
     private lateinit var tvStatus: TextView
+    private lateinit var tvColorName: TextView
     private lateinit var colorBar: View
     private lateinit var btnToggle: Button
     private lateinit var tvManualLabel: TextView
@@ -287,12 +415,18 @@ class MainActivity : Activity() {
     private val uiTicker = object : Runnable {
         override fun run() {
             refreshUi()
-            uiHandler.postDelayed(this, 1000L)
+            val delay = if (LedState.isCharging || (LedState.manualTestMode && LedState.manualChargingTest)) {
+                160L
+            } else {
+                600L
+            }
+            uiHandler.postDelayed(this, delay)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        LedState.loadPrefs(this)
         inputManager = getSystemService(Context.INPUT_SERVICE) as InputManager
 
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -303,35 +437,41 @@ class MainActivity : Activity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#12141A"))
-            setPadding(48, 64, 48, 64)
+            setBackgroundColor(Color.BLACK)
+            setPadding(48, 56, 48, 56)
         }
 
         val tvTitle = TextView(this).apply {
-            text = "DualSense LED Test"
-            textSize = 24f
+            text = "DualSense LED v0.2"
+            textSize = 22f
             setTextColor(Color.WHITE)
         }
 
         tvBattery = TextView(this).apply {
             text = "--%"
-            textSize = 48f
+            textSize = 52f
             setTextColor(Color.WHITE)
-            setPadding(0, 24, 0, 8)
+            setPadding(0, 20, 0, 4)
         }
 
         tvStatus = TextView(this).apply {
             text = "Hazır"
-            textSize = 16f
+            textSize = 15f
             setTextColor(Color.parseColor("#B0B8C8"))
-            setPadding(0, 0, 0, 24)
+        }
+
+        tvColorName = TextView(this).apply {
+            text = "Renk: -"
+            textSize = 14f
+            setTextColor(Color.parseColor("#7D889C"))
+            setPadding(0, 4, 0, 20)
         }
 
         colorBar = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                36
-            )
+                40
+            ).apply { bottomMargin = 24 }
             setBackgroundColor(Color.DKGRAY)
         }
 
@@ -345,17 +485,18 @@ class MainActivity : Activity() {
                 } else {
                     startForegroundService(svc)
                 }
-                uiHandler.postDelayed({ refreshUi() }, 300L)
+                uiHandler.postDelayed({ refreshUi() }, 250L)
             }
         }
 
         val swPalette = Switch(this).apply {
-            text = "Sarı-Lacivert / Yüksek Kontrast Modu"
+            text = "5 Renkli Sade Mod (DSX Tarzı)"
             setTextColor(Color.WHITE)
-            isChecked = LedState.useYellowNavy
-            setPadding(0, 32, 0, 16)
+            isChecked = LedState.useSimpleFiveTier
+            setPadding(0, 32, 0, 12)
             setOnCheckedChangeListener { _, isChecked ->
-                LedState.useYellowNavy = isChecked
+                LedState.saveSimpleMode(this@MainActivity, isChecked)
+                refreshUi()
             }
         }
 
@@ -363,95 +504,48 @@ class MainActivity : Activity() {
             text = "Manuel Renk Testi (Pili Taklit Et)"
             setTextColor(Color.WHITE)
             isChecked = LedState.manualTestMode
-            setPadding(0, 16, 0, 8)
+            setPadding(0, 12, 0, 12)
             setOnCheckedChangeListener { _, isChecked ->
                 LedState.manualTestMode = isChecked
+                LedState.triggerUpdate()
+                refreshUi()
+            }
+        }
+
+        val swChargeTest = Switch(this).apply {
+            text = "Şarj Nefesini Test Et (Manuel Modda)"
+            setTextColor(Color.WHITE)
+            isChecked = LedState.manualChargingTest
+            setPadding(0, 8, 0, 12)
+            setOnCheckedChangeListener { _, isChecked ->
+                LedState.manualChargingTest = isChecked
+                LedState.triggerUpdate()
+                refreshUi()
             }
         }
 
         tvManualLabel = TextView(this).apply {
             text = "Test Değeri: %100"
+            textSize = 15f
             setTextColor(Color.parseColor("#B0B8C8"))
             setPadding(0, 8, 0, 8)
         }
 
         val seekBar = SeekBar(this).apply {
-            max = 10
-            progress = 10
+            max = 9
+            progress = 9
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                    val pct = (p * 10).coerceAtLeast(10)
+                    val pct = (p + 1) * 10
                     LedState.manualPercent = pct
-                    tvManualLabel.text = "Test Değeri: %$pct" + if (pct <= 10) " (Yanıp Söner)" else ""
+                    val (_, name) = LedState.colorInfoForPercent(pct, LedState.useSimpleFiveTier)
+                    val suffix = if (pct <= 10 && !LedState.manualChargingTest) " • Yanıp Söner" else ""
+                    tvManualLabel.text = "Test Değeri: %$pct ($name$suffix)"
+                    LedState.triggerUpdate()
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}
                 override fun onStopTrackingTouch(sb: SeekBar?) {}
             })
         }
 
-        val tvLogTitle = TextView(this).apply {
-            text = "Cihaz Teşhis Bilgisi:"
-            setTextColor(Color.parseColor("#8A94A6"))
-            setPadding(0, 36, 0, 8)
-        }
-
-        tvLog = TextView(this).apply {
-            text = ""
-            textSize = 13f
-            setTextColor(Color.parseColor("#9EF0B5"))
-        }
-
-        root.addView(tvTitle)
-        root.addView(tvBattery)
-        root.addView(tvStatus)
-        root.addView(colorBar)
-        root.addView(btnToggle)
-        root.addView(swPalette)
-        root.addView(swTest)
-        root.addView(tvManualLabel)
-        root.addView(seekBar)
-        root.addView(tvLogTitle)
-        root.addView(tvLog)
-
-        val scroll = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#12141A"))
-            addView(root)
-        }
-        setContentView(scroll)
-    }
-
-    override fun onResume() {
-        super.onResume()
-        uiHandler.post(uiTicker)
-    }
-
-    override fun onPause() {
-        uiHandler.removeCallbacks(uiTicker)
-        super.onPause()
-    }
-
-    private fun refreshUi() {
-        if (!LedState.isServiceRunning) {
-            val (battDev, _, log) = LedState.scanDevices(inputManager)
-            LedState.deviceLog = log
-            if (battDev != null) {
-                LedState.batteryPercent = (battDev.batteryState.capacity * 100f).toInt().coerceIn(0, 100)
-                LedState.batteryStatusText = "Servis kapalı (Kol bağlı)"
-            } else {
-                LedState.batteryPercent = -1
-                LedState.batteryStatusText = "Servis kapalı"
-            }
-        }
-
-        tvBattery.text = if (LedState.batteryPercent >= 0) "%${LedState.batteryPercent}" else "--%"
-        tvStatus.text = LedState.batteryStatusText
-        colorBar.setBackgroundColor(
-            if (LedState.activeColor == 0x00000000) Color.DKGRAY else LedState.activeColor
-        )
-        btnToggle.text = if (LedState.isServiceRunning) "Servisi Durdur" else "Servisi Başlat"
-
-        val errLine = if (LedState.lastError.isNotEmpty()) "\n${LedState.lastError}" else ""
-        tvLog.text = LedState.deviceLog + errLine
-    }
-}
-
+        val tvLogTitle = TextView(this).apply 
