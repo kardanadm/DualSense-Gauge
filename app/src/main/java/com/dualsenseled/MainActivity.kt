@@ -180,7 +180,7 @@ class LedService : Service() {
 
         val channel = NotificationChannel(
             channelId,
-            "DualSense LED Takibi",
+            "DS Gauge Pil Takibi",
             NotificationManager.IMPORTANCE_LOW
         )
         notifManager.createNotificationChannel(channel)
@@ -249,7 +249,7 @@ class LedService : Service() {
             PendingIntent.FLAG_IMMUTABLE
         )
         val builder = Notification.Builder(this, channelId)
-            .setContentTitle("DualSense LED")
+            .setContentTitle("DS Gauge")
             .setContentText(text)
             .setContentIntent(openIntent)
             .setOngoing(true)
@@ -442,7 +442,7 @@ class MainActivity : Activity() {
         }
 
         val tvTitle = TextView(this).apply {
-            text = "DualSense LED v0.2"
+            text = "DualSense Battery Gauge v0.3"
             textSize = 22f
             setTextColor(Color.WHITE)
         }
@@ -490,7 +490,7 @@ class MainActivity : Activity() {
         }
 
         val swPalette = Switch(this).apply {
-            text = "5 Renkli Sade Mod (DSX Tarzı)"
+            text = "4 Renkli Sade Mod (DSX Tarzı)"
             setTextColor(Color.WHITE)
             isChecked = LedState.useSimpleFiveTier
             setPadding(0, 32, 0, 12)
