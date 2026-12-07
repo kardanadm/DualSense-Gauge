@@ -1,3 +1,5 @@
+[![GitHub Downloads](https://img.shields.io/github/downloads/kardanadm/DualSense-Gauge/total?style=for-the-badge&logo=android&label=Downloads)](https://github.com/kardanadm/DualSense-Gauge/releases/latest)
+
 # DS Gauge (Android Battery Monitor for DualSense)
 
 Lightweight **Android** app that displays the battery level of a Bluetooth-connected PS5 DualSense controller through its LED lightbar colors.
