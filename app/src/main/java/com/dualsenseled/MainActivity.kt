@@ -1045,7 +1045,7 @@ class MainActivity : Activity() {
         }
 
         val tvTitle = TextView(this).apply {
-            text = "DualSense Battery Gauge v0.3"
+            text = "DualSense Battery Gauge v0.4"
             textSize = 22f
             setTextColor(Color.WHITE)
         }
